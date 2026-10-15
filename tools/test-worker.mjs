@@ -492,6 +492,50 @@ let token1 = '', uid1 = '';
   const edge = await up(t3, { game: 'racing3d', track: 'ring', lap: 18345, data: '1,2,3;'.repeat(4000) });
   ok('data 正好 24000 字符 → 收下（边界含）', edge.status === 200 && (await j(edge)).kept === true, String(edge.status));
 
+  /* 实际赛车编码器生成 g1 + 车型头；只测旧数字串会漏掉整个真实客户端无法上传的回归。 */
+  const raceData = 'g1|coupe|18345|0,21000,0,1571;100,20900,-200,1600;18345,21000,0,1571';
+  const raceUp = await up(t3, { game: 'racing3d', track: 'g1-roundtrip', lap: 18345, data: raceData });
+  const raceRead = await j(await get('game=racing3d&track=g1-roundtrip&name=ghostdata'));
+  ok('真实赛车 g1 编码可上传并原样公开读回',
+    raceUp.status === 200 && (await j(raceUp)).kept === true && raceRead.ghost?.data === raceData,
+    String(raceUp.status));
+  const altModel = await up(t3, { game: 'racing3d', track: 'g1-model', lap: 1000,
+    data: 'g1|future_model-2|1000|8,-20000,1234,-3142;998,20000,-1234,3142' });
+  ok('g1 接受合法车型 id 和非零首帧，不限制为已知车型', altModel.status === 200);
+  const malformedG1 = [
+    raceData.replace('g1|', 'g2|'),
+    raceData.replace('coupe', '<script>'),
+    raceData.replace('coupe', 'a'.repeat(33)),
+    raceData.replace('|18345|', '|18000|'),
+    raceData.replace('|18345|', '|18345x|'),
+    'g1|coupe|18345|0,1,2,3',
+    'g1|coupe|18345|-1,1,2,3;100,1,2,3',
+    'g1|coupe|18345|100,1,2,3;100,2,3,4',
+    'g1|coupe|18345|100,1,2,3;99,2,3,4',
+    'g1|coupe|18345|0,1,2,3;18346,2,3,4',
+    'g1|coupe|18345|0,1,2,3;100,2,3',
+    'g1|coupe|18345|0,1,2,3;100,2,3,4,5',
+    'g1|coupe|18345|0,1,2,3;100,2.5,3,4',
+    'g1|coupe|18345|0,1,2,3;100,NaN,3,4',
+    'g1|coupe|18345|0,1,2,3;100,9007199254740992,3,4',
+    raceData + ';',
+    raceData + '|extra',
+  ];
+  let badG1 = 0;
+  for (const data of malformedG1) {
+    const response = await up(t3, { game: 'racing3d', track: 'g1-invalid', lap: 18345, data });
+    if (response.status === 400 && (await j(response)).err === 'bad_data') badG1++;
+  }
+  ok('g1 拒绝坏版本、车型、圈时、帧格式和非递增时间（' + malformedG1.length + ' 组）', badG1 === malformedG1.length);
+
+  /* 用安全整数的前导零补齐长度，只考察传输上限，不卡在字段格式上。 */
+  const sizeBase = 'g1|coupe|1000|0,0,0,0;1000,0,0,0';
+  const sizeEdge = sizeBase.replace('1000,0,0,0', '1000,' + '0'.repeat(24000 - sizeBase.length + 1) + ',0,0');
+  const g1Edge = await up(t3, { game: 'racing3d', track: 'g1-edge', lap: 1000, data: sizeEdge });
+  const g1Over = await up(t3, { game: 'racing3d', track: 'g1-edge', lap: 1000, data: sizeEdge + '0' });
+  ok('g1 数据恰好 24000 字符可上传，24001 字符拒绝',
+    sizeEdge.length === 24000 && g1Edge.status === 200 && g1Over.status === 400 && (await j(g1Over)).err === 'bad_data');
+
   /* GET 的参数校验与大小写口径 */
   const gNoName = await get('game=racing3d&track=ring');
   ok('GET 缺 name → 400 bad_name', gNoName.status === 400 && (await j(gNoName)).err === 'bad_name', String(gNoName.status));

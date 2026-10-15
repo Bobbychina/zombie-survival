@@ -269,7 +269,7 @@ async function ghWriteFile(env, uid, st, name, payload, opts) {
      POST /api/ghost   Authorization: Bearer <会话>   —— 上传（**要登录**）
        Body: { game:'racing3d', track:'oval', lap:18345, data:'0,0,0,0;16,1,2,0.1;...' }
          · lap  这条幽灵对应的**单圈毫秒整数**，1000 ~ 600000
-         · data 客户端采样串（纯 ASCII，逗号/分号分隔的数字），1 ~ 24000 字符，字符集 [0-9eE+-.,;:|\s]
+         · data 客户端采样串，1 ~ 24000 字符；支持 g1|车型id|单圈毫秒|t,x,z,yaw;...，兼容历史纯数字串
          · 名字只认会话里的账号名，**body 里塞 name 一律忽略**（否则谁都能往别人名下写幽灵）
        响应：
          { ok:true,  kept:true,  best:<lap> }            写入成功（比原来的更好）
@@ -287,7 +287,28 @@ async function ghWriteFile(env, uid, st, name, payload, opts) {
        冷却键 ghostcd:<game>:<track>:<账号名小写>；账号名键段统一小写（注册本来就大小写不敏感）
    ---------------------------------------------------------------------------- */
 const GHOST_LAP_MIN = 1000, GHOST_LAP_MAX = 600000;        // 单圈 1 秒 ~ 10 分钟
-const GHOST_DATA_RE = /^[0-9eE+\-.,;:|\s]{1,24000}$/;      // 长度与字符集一起卡（顺手挡住 24001 字符的超长串）
+const GHOST_DATA_RE = /^[0-9eE+\-.,;:|\s]{1,24000}$/;      // 历史纯数字格式，保留已有客户端契约
+/** 赛车实际使用 g1 头与车型 id，不能交给纯数字白名单；逐字段校验，不放宽任意字母。 */
+function ghostDataValid(data, lap) {
+  if (typeof data !== 'string' || !data.length || data.length > 24000) return false;
+  if (GHOST_DATA_RE.test(data)) return true;
+  const parts = data.split('|');
+  if (parts.length !== 4 || parts[0] !== 'g1' || !/^[a-z][a-z0-9_-]{0,31}$/.test(parts[1])) return false;
+  if (!/^\d+$/.test(parts[2]) || Number(parts[2]) !== lap) return false;
+  const rows = parts[3].split(';');
+  if (rows.length < 2) return false;
+  let previousTime = -1;
+  for (const row of rows) {
+    const fields = row.split(',');
+    if (fields.length !== 4 || fields.some(field => !/^-?\d+$/.test(field))) return false;
+    const values = fields.map(Number);
+    if (values.some(value => !Number.isSafeInteger(value))) return false;
+    const time = values[0];
+    if (time <= previousTime || time > lap) return false;
+    previousTime = time;
+  }
+  return true;
+}
 const GHOST_CD_SEC = 30;                                   // 同一个人 + 同一条赛道 30 秒一次
 const ghostKey = (game, track, name) => 'ghost:' + game + ':' + track + ':' + String(name).toLowerCase();
 const ghostCdKey = (game, track, name) => 'ghostcd:' + game + ':' + track + ':' + String(name).toLowerCase();
@@ -599,7 +620,7 @@ export async function handle(req, env) {
       /* lap 必须是整数：scoreNum 会向下取整，所以再比一次原值，挡住 18345.5 这种 */
       const lap = scoreNum(b.lap, GHOST_LAP_MIN, GHOST_LAP_MAX);
       if (lap === null || lap !== Number(b.lap)) return ghostErr(req, 'bad_lap');
-      if (typeof b.data !== 'string' || !GHOST_DATA_RE.test(b.data)) return ghostErr(req, 'bad_data');
+      if (!ghostDataValid(b.data, lap)) return ghostErr(req, 'bad_data');
 
       const name = String(me.name || '').slice(0, 24);           // 名字只认会话，body 里的 name 一律不看（防冒充）
       /* 冷却闸在写之前：同一人同赛道 30 秒内重复提交直接回 cooldown（与 /api/score 的闸门顺序一致） */
