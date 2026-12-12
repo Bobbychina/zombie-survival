@@ -103,10 +103,16 @@ export function stampInPlace(s: Record<string, unknown>): { d: string; at: strin
   return sig as { d: string; at: string; prev?: string };
 }
 
-type SaveListener = (digest: string) => void;
+// Capture the account at the time of the save. Listeners must await this
+// write's own result, not the next write in the queue.
+type SaveListener = (digest: string, landed: Promise<boolean>, snapshot: string) => void;
 const saveListeners: SaveListener[] = [];
-/** 订阅"有一次存档真的落盘了"——云同步用它，比包 legacy 的 autosave 靠谱（见下面 installWriteHook 的注释） */
 export function onSaveWritten(cb: SaveListener): void { saveListeners.push(cb); }
+function notifySave(digest: string, landed: Promise<boolean>, snapshot: string): void {
+  for (const cb of saveListeners) {
+    try { cb(digest, landed, snapshot); } catch (e) { console.warn('[v4] 存档回调失败', e); }
+  }
+}
 
 /** 内存里那份状态的指纹（判断这次写入是不是"游戏自己写的"）
  *  M36：先按"落盘的样子"归一化（JSON 往返）再算指纹——否则活对象里的 undefined / 函数
@@ -124,10 +130,11 @@ export function installWriteHook(): void {
      于是**指纹一直没盖上**（实测：解密出来的档里 __integrity 恒为 null，"本次会补上"永远不兑现，
      云存档校验也就失去本地这一环）。所以要在"明文进加密器之前"再挂一层。
      钩子在 main.ts 里于 L.boot() 之前安装，那时 V4Vault 已经挂上去了（main.ts 先 await init 再挂）。 */
-  const vault = (window as any).V4Vault as { write?: (plain: string, opts?: unknown) => void; __intHooked?: boolean } | undefined;
+  const vault = (window as any).V4Vault as { write?: (plain: string, opts?: unknown) => Promise<boolean>; __intHooked?: boolean } | undefined;
   if (vault && typeof vault.write === 'function' && !vault.__intHooked) {
     const origWrite = vault.write.bind(vault);
     vault.write = function (plain: string, opts?: unknown) {
+      let stamped = '';
       try {
         const obj = JSON.parse(plain);
         /* 同 localStorage 钩子的口径：只给"游戏自己写出来的那份"盖（内容与内存里的 L.S 一致），
@@ -136,14 +143,16 @@ export function installWriteHook(): void {
         if (obj && typeof obj === 'object' && !Array.isArray(obj) && live && digest(canon(obj as Record<string, unknown>)) === live) {
           const sig = stampInPlace(obj as Record<string, unknown>);
           plain = JSON.stringify(obj);
-          for (const cb of saveListeners) { try { cb(sig.d); } catch (e) { console.warn('[v4] 存档回调失败', e); } }
+          stamped = sig.d;
         } else {
           /* 兜底可见化：以前这种情况是"静默不盖章"，本地档就一直没有指纹（M36 自查踩到）。
              现在打一条 warn，将来再出问题一眼能看见。 */
           console.warn('[v4] 这次写档不是当前内存状态（保留原指纹，不重盖）');
         }
       } catch { /* 不是 JSON 就原样交给保险箱（它会按明文加密） */ }
-      return origWrite(plain, opts);
+      const landed = origWrite(plain, opts);
+      if (stamped) notifySave(stamped, landed, plain);
+      return landed;
     };
     vault.__intHooked = true;
   }
@@ -152,6 +161,7 @@ export function installWriteHook(): void {
   if (proto.__intHooked) return;
   const orig = proto.setItem;
   proto.setItem = function (key: string, value: string) {
+    let stamped = '';
     if (key === SAVE_KEY && typeof value === 'string') {
       try {
         const obj = JSON.parse(value);
@@ -163,14 +173,15 @@ export function installWriteHook(): void {
           if (live && digest(canon(obj as Record<string, unknown>)) === live) {
             const sig = stampInPlace(obj as Record<string, unknown>);
             value = JSON.stringify(obj);
-            for (const cb of saveListeners) { try { cb(sig.d); } catch (e) { console.warn('[v4] 存档回调失败', e); } }
+            stamped = sig.d;
           } else {
             console.warn('[v4] 检测到不是游戏写出的存档（保留原指纹以便取证）');
           }
         }
       } catch (e) { /* 不是 JSON（不该发生）就原样写，交给 legacy 自己的容错 */ }
     }
-    return orig.call(this, key, value);
+    orig.call(this, key, value);
+    if (stamped) notifySave(stamped, Promise.resolve(true), value);
   };
   proto.__intHooked = true;
 }

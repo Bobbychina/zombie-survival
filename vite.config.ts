@@ -1,9 +1,10 @@
+import { accountPlugin } from './tools/account-script.mjs';
 import { defineConfig } from 'vite';
 import { viteSingleFile } from 'vite-plugin-singlefile';
 
 export default defineConfig({
   base: './',
-  plugins: [viteSingleFile()],
+  plugins: [viteSingleFile(), accountPlugin()],
   build: {
     outDir: 'dist',
     emptyOutDir: true,

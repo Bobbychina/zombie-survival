@@ -7,14 +7,18 @@
   "scripts": {
     "dev": "vite",
     "build": "node tools/build.mjs",
+    "build:account": "node tools/build-account.mjs",
     "preview": "vite preview",
     "test": "vitest run",
+    "test:account": "node --test tools/build.test.mjs tools/sync-site.test.mjs tools/account-script.test.mjs",
+    "test:vault": "node --test tools/vault-browser.test.mjs",
     "test:verbose": "vitest run --config vitest.verbose.config.ts",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "sync:site": "node tools/sync-site.mjs"
   },
   "devDependencies": {
+    "rollup": "4.63.2",
     "typescript": "^5.6.3",
     "vite": "^5.4.10",
     "vite-plugin-singlefile": "^2.0.3",

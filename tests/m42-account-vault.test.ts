@@ -1,53 +1,137 @@
-/* M42：账号库那份"用旧密钥写的"副本不再刷屏（用户报障：「什么鬼」+ 满屏 ⚠️ 账号库里那份存档解不开）
-   为什么会发生：account-vault 里有个 15 秒一次的预热循环，每轮对每个槽 hydrate 一次；
-   那份副本是用**旧密钥**写的（换过浏览器 / 清过站点数据），于是每 15 秒甩一行警告 —— 挂机十分钟四十行。
-   本组测的是"解不开时的策略"与接线（不许再回到"每次都喊"）。 */
-import { describe, it, expect } from 'vitest'
-import { readFileSync } from 'node:fs'
-import { unreadablePolicy, unreadableHint } from '../src/v4/account-vault-core'
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { DshAccount } from '../src/account/account.d.ts';
 
-describe('M42 · 账号库副本解不开时的策略', () => {
-  it('第一次：警告一次；有兜底明文时顺手重建', () => {
-    expect(unreadablePolicy({ warned: false, hasFallback: false })).toEqual({ warn: true, retry: false, heal: false })
-    expect(unreadablePolicy({ warned: false, hasFallback: true })).toEqual({ warn: true, retry: false, heal: true })
-  })
-  it('已经警告过：不再警告、也不再重试（这就是"每 15 秒一条"的根治）', () => {
-    expect(unreadablePolicy({ warned: true, hasFallback: false })).toEqual({ warn: false, retry: false, heal: false })
-    expect(unreadablePolicy({ warned: true, hasFallback: true })).toEqual({ warn: false, retry: false, heal: true })
-  })
-  it('警告文案要说清"进度没事"（玩家第一反应是"我的档没了？"）', () => {
-    expect(unreadableHint(false)).toContain('本地进度不受影响')
-    expect(unreadableHint(true)).toContain('重建')
-    expect(unreadableHint(true)).toContain('本地进度')
-  })
-  it('模拟 15 秒 × 10 轮预热循环：警告总数仍然是 1 条（原来 10 条）', () => {
-    let warned = false
-    let total = 0
-    for (let tick = 0; tick < 10; tick++) {
-      const p = unreadablePolicy({ warned, hasFallback: true })
-      if (p.warn) { total++; warned = true }
-      /* retry 永远是 false：解不开的槽不会再被反复解（省 CPU、也省日志） */
-      expect(p.retry).toBe(false)
-    }
-    expect(total).toBe(1)
-  })
-})
+const game = 'zombie-survival';
+const { log, readKey } = vi.hoisted(() => ({
+  log: vi.fn(),
+  readKey: vi.fn(async (): Promise<string | null> => btoa('k'.repeat(32))),
+}));
+vi.mock('../src/main', () => ({ L: { log } }));
+vi.mock('../src/v4/save-vault', () => ({
+  SaveVault: { getKeyRaw: readKey, currentPlain: () => JSON.stringify({ level: 999 }) },
+}));
 
-describe('M42 · 接线（别再回到"每轮预热都喊一次"）', () => {
-  const src = readFileSync('src/v4/account-vault.ts', 'utf8')
-  it('解不开的槽会被记住，后续 hydrate 直接返回（不重复解密、不重复刷日志）', () => {
-    expect(src).toContain('const badSlots = new Set<string>()')
-    expect(src).toContain('if (badSlots.has(sk)) return null')
-    expect(src).toContain('unreadablePolicy({ warned: badSlots.has(sk)')
-  })
-  it('15 秒预热与初始化都带上"当前进度"当兜底（自愈）', () => {
-    expect(src).toContain('warmUp(\'zombie-survival\', liveSaveObj())')
-    expect(src).toContain('function liveSaveObj()')
-    expect(src).toContain('sealMainSlot = (game: string, fallback?: unknown)')
-  })
-  it('自愈会重建副本并把这一槽从"解不开"名单里放出来', () => {
-    expect(src).toContain('async function resealWith(')
-    expect(src).toContain('badSlots.delete(slotKeyFor(game, slot))')
-    expect(src).toContain('账号库存档已用当前进度重建')
-  })
-})
+afterEach(() => {
+  vi.clearAllTimers();
+  vi.useRealTimers();
+  vi.resetModules();
+  vi.clearAllMocks();
+  readKey.mockResolvedValue(btoa('k'.repeat(32)));
+});
+
+async function fixture(initial: unknown, slot = 'main', cloud?: unknown) {
+  vi.useFakeTimers();
+  const vault = await import('../src/v4/account-vault');
+  const state = { data: initial, uid: 'a', site: 'site-A', time: '2026-01-01T00:00:00Z' };
+  const write = vi.fn((_game: string, _slot: string, data: unknown, _options?: unknown) => {
+    state.data = structuredClone(data);
+    return { ok: true, updatedAt: state.time };
+  });
+  const send = vi.fn(async () => ({ ok: true, pushed: [slot] }));
+  const api = {
+    currentUid: () => state.uid, siteIdentity: () => state.site,
+    saveGet: () => structuredClone(state.data),
+    saveInfo: () => ({ updatedAt: state.time, cloud }),
+    slots: () => [{ slot }], savePut: write,
+    pushAll: send, pullAll: send, syncNow: send,
+  } as unknown as DshAccount;
+  vault.interceptAccount(api);
+  return { state, write, send, api, vault, warm: () => vault.warmUp(game) };
+}
+
+describe('M42 · 账号存档的原件保护', () => {
+  it('只迁移该槽自己的明文，保留云端来源、时间和离线标记', async () => {
+    const cloud = { provider: 'github' };
+    const { api, state, write, warm } = await fixture({ level: 19 }, 'main', cloud);
+    await warm();
+    await warm();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledWith(game, 'main', expect.stringMatching(/^ZSV2:/),
+      { noServer: true, updatedAt: state.time, cloud });
+    expect(api.saveGet(game, 'main')).toEqual({ level: 19 });
+  });
+
+  it.each(['ZSV2:broken', 'ZSV2:hash:!:QQ==', 'ZSV2:hash:YWJjZA==:QQ==', 'ZSV2:hash:QUJDREVGR0g=:'])(
+    '格式异常时预读十轮只警告一次，拒绝覆盖和上传 %s', async raw => {
+      const { state, write, send, api, warm, vault } = await fixture(raw);
+      await Promise.all([warm(), warm()]);
+      await vi.advanceTimersByTimeAsync(150000);
+      expect((await api.pushAll(game)).ok).toBe(false);
+      expect((await api.syncNow(game)).ok).toBe(false);
+      expect(api.savePut(game, 'main', { level: 100 }).ok).toBe(false);
+      expect((await vault.saveForUpload(game, 'main', { level: 101 })).ok).toBe(false);
+      expect(state.data).toBe(raw);
+      expect(write).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+      expect(log).toHaveBeenCalledTimes(1);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('已保留原件'), 'danger');
+    });
+
+  it('密钥不符时保护本机副本，替换成可读密文后可再读取', async () => {
+    const { api, state, write, warm } = await fixture({ level: 11 });
+    await warm();
+    const original = String(state.data);
+    state.data = { level: 12 };
+    await warm();
+    const bad = String(state.data).replace(/^ZSV2:[^:]+:/, 'ZSV2:bad:');
+    state.data = bad;
+    write.mockClear();
+    await warm();
+    await warm();
+    expect(state.data).toBe(bad);
+    expect(log).toHaveBeenCalledTimes(1);
+    state.data = original;
+    await warm();
+    expect(api.saveGet(game, 'main')).toEqual({ level: 11 });
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('其他槽和其他账号的同名副本按各自的原件处理', async () => {
+    const { state, write, warm } = await fixture('ZSV2:invalid', 'other', { provider: 'microsoft' });
+    await warm();
+    state.uid = 'b';
+    await warm();
+    state.uid = 'a';
+    await warm();
+    expect(log).toHaveBeenCalledTimes(2);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('加密成功才写入，一次写入的就是密文', async () => {
+    const { api, vault, write, send } = await fixture(null);
+    const snapshot = { level: 35 };
+    const result = await vault.saveForUpload(game, 'main', snapshot);
+    expect(result.ok).toBe(true);
+    snapshot.level = 41;
+    expect(api.saveGet(game, 'main')).toEqual({ level: 35 });
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledWith(game, 'main', expect.stringMatching(/^ZSV2:/), { noServer: true });
+    expect((await api.pushAll(game)).ok).toBe(true);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('取不到密钥时不会把进度改存成明文', async () => {
+    readKey.mockResolvedValue(null);
+    const { vault, state, write } = await fixture(null);
+    expect((await vault.saveForUpload(game, 'main', { level: 6 })).ok).toBe(false);
+    expect(state.data).toBeNull();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each(['uid', 'site', 'time', 'data'] as const)('等待加密时 %s 变化会中止写入', async field => {
+    const { vault, state, write } = await fixture(null);
+    const saving = vault.saveForUpload(game, 'main', { level: 7 });
+    state[field] = 'changed';
+    expect((await saving).ok).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('旧槽的预读不能把另一标签页的新进度写回去', async () => {
+    const { state, write, warm } = await fixture({ level: 7 });
+    const loading = warm();
+    state.data = { level: 89 };
+    await loading;
+    expect(state.data).toEqual({ level: 89 });
+    expect(write).not.toHaveBeenCalled();
+  });
+});

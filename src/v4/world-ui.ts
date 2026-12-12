@@ -711,7 +711,8 @@ function poiCard(): string {
   const iplan = poi && interiorHost(b.poi) ? buildInterior(poi, s.seed + '|' + s.region + '|' + ikey) : null;
   const ist = iplan ? (s.interiors[ikey] || { rooms: {} }) : null;
   const isum = iplan && ist ? interiorSummary(iplan, ist) : null;
-  let body = '';
+  let body = '<div class="location-scene"><span class="scene-kicker">余烬 / 第 ' + L.S.day + ' 天</span>' +
+    '<strong>' + esc(b.name) + '</strong><span>' + esc(biomeName(b)) + ' · 区块 ' + b.x + ',' + b.y + '</span></div>';
   if (radLv > 0) body += '<div class="hint" style="color:' + (radLv >= 2 ? '#e0736a' : '#e0b06a') + '">' +
     esc(geigerText(radLv, hasGeiger())) + '　待在这里每走一步都会累积。</div>';
   if (poi) {

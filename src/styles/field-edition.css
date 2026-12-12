@@ -1,0 +1,27 @@
+/* Survival field dossier; gameplay geometry stays unchanged. */
+:root{--bg:#131914;--panel:#1b241c;--panel2:#222c21;--line:#3f4d3c;--line2:#59644b;--ink:#e0e3d3;--dim:#a5af96;--bone:#f0ecda;--warn:#d5ba6f;--blood:#b85f42;--blood2:#df8862;--med:#88ae78;--cold:#84a4a0;--r:1px}
+body::before,body::after{display:none}
+#app{background:var(--panel)}#hazard{height:3px;background:var(--warn)}
+#topbar,#hud,#tabs{background:var(--bg);border-color:var(--line)}
+#topbar .title{font-size:17px;font-weight:850;letter-spacing:2px;color:var(--bone)}
+#topbar .ver{font-family:var(--mono);color:var(--dim)}
+#topbar .title::before{content:'SURVIVAL / ';font:10px var(--mono);color:var(--warn);letter-spacing:1px}
+.icobtn,.btn,.tab,.card,.sect,.panel,.mv-slot,.v4-card{border-radius:1px!important;box-shadow:none!important}
+.btn,.icobtn{background:var(--panel2);color:var(--ink)}
+.btn.primary,.btn.blood{background:var(--blood);color:var(--bone);border-color:var(--blood)}
+.tab.on{color:var(--warn);background:var(--panel2);border-bottom:2px solid var(--warn)}
+.sect-title{font-family:var(--mono);letter-spacing:1px;color:var(--warn);border-bottom:1px solid var(--line);padding-bottom:8px}
+.bar,.bar i{border-radius:0;box-shadow:none}
+.bar i.hp{background:var(--blood2)}.bar i.sta{background:var(--med)}.bar i.hun{background:var(--warn)}.bar i.thi{background:var(--cold)}
+#log{background:var(--bg);color:var(--dim);border-color:var(--line)}#view{background:var(--panel)}
+.v4world{background:var(--bg);border:1px solid var(--line)}.wlegend,.wlegend-box{font-family:var(--mono)}
+.v4card{background:var(--panel2);border-color:var(--line);border-radius:1px;box-shadow:none}
+#v4mapwin{background:var(--bg);border-color:var(--line2);border-radius:1px;box-shadow:0 12px 24px #0005}
+#v4mapwin .mwhead{background:var(--panel2)}
+#v4mapwin #v4world{background:var(--bg)}
+.v4card .card-hd{border-bottom:1px solid var(--line);padding-bottom:8px}
+.mv-slot{background:var(--panel2);border-color:var(--line)}.mv-slot:hover:not(:disabled){background:var(--panel);border-color:var(--warn)}
+input,select,textarea{background:var(--bg);color:var(--ink);border-color:var(--line2);border-radius:1px}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid var(--warn);outline-offset:3px}
+@media(max-width:600px){#topbar .title::before{display:none}.btn{min-height:36px}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important}}

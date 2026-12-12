@@ -1,36 +1,31 @@
 /**
- * M29 账号库加密的**接线**（DOM 侧）：把 `src/account/account.js` 的记录读写劫持进密文世界。
- *
- * 背景（用户原话）：「强制云端存档或者本地存档，不做可直接导出存档，然后加密我有一个 idea：
- *   可以生成 128 位加密密钥放在 worker 里面，然后呢每次上传存档或者本地存储都经过这个加密」。
- * 游戏主档由 `save-vault.ts` 负责（worker + AES-GCM + `ZSV1:`）；**账号库那条链路**（本机记录、
- * GitHub Gist、OneDrive）之前还是明文，这里补上（`ZSV2:`，密钥同样来自 worker 生成的那把）。
- *
- * 同步问题：`DSHAccount.saveGet()` 是同步 API，所以密钥原文要拿到主线程（`SaveVault.getKeyRaw`），
- * 再把 AES-CTR 密钥流预生成好、同步加解密（见 account-vault-core.ts）。内存里维护
- * `uid/game/slot → { sealed, plain }` 镜像：**只要账号库的按键里还是明文，就读它**（保证读到的
- * 永远是最新那份，不会出现"写新档读到旧档"）；密文写下去之后镜像就同步给明文。
- * 冷启动（刷新后）明文不在内存里，由 `hydrate()` 在异步路径里解回来。
+ * 游戏主档 ZSV1 和账号槽 ZSV2 使用独立密钥。账号库保留同步读写接口，
+ * 这里只缓存与磁盘密文完全一致的明文。读取失败时保留原件并暂停覆盖。
  */
-import type { DshAccount } from '../account/account.d.ts';
+import type { DshAccount, AccountResult } from '../account/account.d.ts';
 import { L } from '../main';
 import { SaveVault } from './save-vault';
 import {
-  ENVELOPE_MAGIC, checksum, isEnvelope, makeCipher, newPrefix, parseEnvelope, sealText, unsealSave,
-  unreadablePolicy, unreadableHint,
+  ENVELOPE_MAGIC, b64to, isEnvelope, makeCipher, newPrefix, parseEnvelope, sealText, unsealSave,
   type SyncCipher,
 } from './account-vault-core';
 
-interface Rec { sealed: string | null; plain: unknown; sig: string; held?: boolean }
+interface Rec { sealed: string; plain: unknown }
 
 type Acct = DshAccount & Record<string, any>;
 
 let cipher: SyncCipher | null = null;
 let opening: Promise<SyncCipher | null> | null = null;
 let api: Acct | null = null;
+let readStored: DshAccount['saveGet'];
+let writeStored: DshAccount['savePut'];
 let warmTimer: ReturnType<typeof setInterval> | null = null;
-/** M42：解不开过的槽（`游戏/槽位`）——不再重复尝试、不再重复刷日志，直到这一槽被重建/重写 */
-const badSlots = new Set<string>();
+// 每个账号、游戏和槽位只记住最后一次失败的密文，另一标签页换档后仍可重试。
+const badSlots = new Map<string, string>();
+export function unreadableHint(): string {
+  const i18n = (globalThis as any).I18N;
+  return i18n?.t('games.saves.unreadable') ?? '此设备无法解密账号存档，已保留原件并暂停覆盖。请在原设备和浏览器中读取。';
+}
 const deps = { subtle: crypto.subtle, randomBytes: (n: number) => crypto.getRandomValues(new Uint8Array(n)) };
 
 /** 内存镜像：同一份存档的「密文 + 明文」 */
@@ -40,209 +35,198 @@ const mirrorGet = (game: string, slot: string): Rec | undefined => {
   const id = api?.currentUid?.();
   return id ? mirror.get(mkey(id, game, slot)) : undefined;
 };
-/** 内容指纹：密文每次都不同（随机计数器前缀），所以"镜像是不是这一份"只能比明文，不能比密文 */
-const sigOf = (v: unknown): string => {
-  try { return checksum(typeof v === 'string' ? v : JSON.stringify(v)); } catch { return 'x'; }
-};function b64ToBytes(s: string): Uint8Array {
-  const bin = atob(s);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
 
-/** 把 worker 给的那把密钥原文收进主线程的同步密码 */
 async function open(): Promise<SyncCipher | null> {
   if (cipher) return cipher;
   if (!opening) {
     opening = (async () => {
-      const raw = await SaveVault.getKeyRaw({ tag: 'account-save-v1' }).catch(() => null);
-      if (!raw) { L.log('⚠️ 账号库存档加密不可用（拿不到密钥）：本机与云上的账号存档退回明文兜底。', 'danger'); return null; }
+      const raw = await SaveVault.getKeyRaw({ tag: 'account-save-v1' });
+      if (!raw) return null;
       const key = await crypto.subtle.importKey(
-        'raw', b64ToBytes(raw) as unknown as BufferSource, { name: 'AES-CTR' }, false, ['encrypt', 'decrypt']);
-      const c = makeCipher(key, deps);
-      await c.prepare(newPrefix(deps), 1 << 12);
-      cipher = c;
-      return c;
-    })();
+        'raw', b64to(raw) as unknown as BufferSource, { name: 'AES-CTR' }, false, ['encrypt', 'decrypt']);
+      cipher = makeCipher(key, deps);
+      return cipher;
+    })().catch(() => null).finally(() => { opening = null; });
   }
-  return await opening;
+  return opening;
 }
 
-/** 备好够长的一段密钥流（异步），再同步封一条记录；封不了就原样返回（兜底不丢档） */
-async function sealAsync(obj: unknown): Promise<unknown> {
+// 只接受游戏状态对象。失败时不写入任何替代值。
+async function sealAsync(obj: unknown): Promise<string | null> {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
   const c = await open();
-  if (!c || !obj || typeof obj !== 'object') return obj;
-  let plain: string;
-  try { plain = JSON.stringify(obj); } catch { return obj; }
-  const bytes = new TextEncoder().encode(plain).length;    // 按**字节**备流（中文一个字 3 字节）
-  const prefix = newPrefix(deps);
-  await c.prepare(prefix, bytes);
-  try { return sealText(c, plain, prefix); } catch { return obj; }
+  if (!c) return null;
+  try {
+    const plain = JSON.stringify(obj);
+    const prefix = newPrefix(deps);
+    await c.prepare(prefix, new TextEncoder().encode(plain).length);
+    return sealText(c, plain, prefix);
+  } catch { return null; }
 }
 
-/** 冷启动后把磁盘上的密文解回内存：之后 `saveGet` 就能同步拿到明文。
- *  M42：解不开时**只警告一次**，并把这一槽记成"别再试了"（15 秒一次的预热循环原来是刷屏元凶）；
- *  如果调用方给了兜底明文（当前进度），直接重建这份副本 —— 比一直提示有用。
- *  @param fallback 当前进度的明文（可选；`ensureSealed`/`warmUp` 从 SaveVault 取） */
-export async function hydrate(game: string, slot: string, fallback?: unknown): Promise<unknown> {
-  const a = api; if (!a) return null;
-  const raw = a.saveGet(game, slot);
-  if (raw === null || raw === undefined) return null;
-  const id = a.currentUid?.();
-  const k = id ? mkey(id, game, slot) : null;
-  const sk = (k || (game + '/' + slot));
-  if (typeof raw === 'string' && isEnvelope(raw)) {
-    const prev = k ? mirror.get(k) : undefined;
-    const env = parseEnvelope(raw);
-    if (!env) return null;
-    /* 镜像里就是这一份（明文指纹对得上）→ 直接给明文，不必再解一次 */
-    if (prev?.held && prev.sig === env.sig) return prev.plain;
-    /* 上一次就没解开过：不再重复尝试、更不再重复刷日志（同一份内容不会因为再等 15 秒就变得能解开） */
-    if (badSlots.has(sk)) return null;
-    const c = await open(); if (!c) return null;
+// 读取本地或下载的账号档时执行相同的结构和校验和检查。
+async function decodeRecord(raw: string): Promise<unknown> {
+  const env = parseEnvelope(raw);
+  if (!env || !env.bytes) return null;
+  const c = await open();
+  if (!c) return null;
+  try {
     await c.prepare(env.prefix, env.bytes);
     const obj = unsealSave(c, raw);
-    if (obj === null) {
-      const policy = unreadablePolicy({ warned: badSlots.has(sk), hasFallback: fallback !== undefined && fallback !== null });
-      badSlots.add(sk);
-      if (policy.warn) L.log('⚠️ ' + unreadableHint(fallback !== undefined && fallback !== null), 'danger');
-      if (policy.heal) await resealWith(game, slot, fallback, k);
+    return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : null;
+  } catch { return null; }
+}
+
+export async function hydrate(game: string, slot: string): Promise<unknown> {
+  const a = api, uid = a?.currentUid();
+  if (!a || !uid) return null;
+  const key = mkey(uid, game, slot);
+  const raw = readStored(game, slot);
+  if (raw == null) return null;
+  if (typeof raw === 'string') {
+    const cached = mirror.get(key);
+    if (cached?.sealed === raw) {
+      badSlots.delete(key);
+      return cached.plain;
+    }
+    if (badSlots.get(key) === raw) return null;
+    const plain = await decodeRecord(raw);
+    if (uid !== a.currentUid() || readStored(game, slot) !== raw) return null;
+    if (plain === null) {
+      if (badSlots.get(key) !== raw) L.log('⚠️ ' + unreadableHint(), 'danger');
+      badSlots.set(key, raw);
       return null;
     }
-    if (k) mirror.set(k, { sealed: raw, plain: obj, sig: env.sig, held: true });
-    return obj;
+    badSlots.delete(key);
+    mirror.set(key, { sealed: raw, plain });
+    return plain;
   }
-  /* 老明文记录：就地加密回写（迁移只有这一次） */
+  // 只迁移原槽自己的明文，保留时间戳和云端来源。
   const sealed = await sealAsync(raw);
-  const sig = sigOf(raw);
   if (typeof sealed === 'string') {
-    a.savePut(game, slot, sealed);
-    if (k) mirror.set(k, { sealed, plain: raw, sig, held: true });
+    if (uid !== a.currentUid() || !replaceLocal(game, slot, raw, sealed)) return null;
+    badSlots.delete(key);
+    mirror.set(key, { sealed, plain: raw });
   }
   return raw;
 }
 
-/** 上传/同步之前：把某个槽在磁盘上确认成密文（云路走 `saveGet`，取到的就是密文串）
- *  M42：副本解不开时不干瞪眼 —— 有兜底明文（当前进度）就用它重建这一槽。 */
-export async function ensureSealed(game: string, slot: string, fallback?: unknown): Promise<void> {
-  const a = api; if (!a) return;
-  const raw = a.saveGet(game, slot);
-  if (raw === null || raw === undefined || isEnvelope(raw)) {
-    /* 已是密文：确认它还解得开；解不开就（在能拿到进度时）重建 */
-    if (typeof raw === 'string' && isEnvelope(raw)) {
-      const plain = await hydrate(game, slot, fallback);
-      if (plain === null && fallback !== undefined && fallback !== null && badSlots.has(slotKeyFor(game, slot))) {
-        await resealWith(game, slot, fallback, null);
-      }
-    }
-    return;
+// Re-encryption is a representation change, not a new save or a cloud upload.
+function replaceLocal(game: string, slot: string, original: unknown, sealed: string): boolean {
+  const info = api?.saveInfo(game, slot);
+  if (!info || JSON.stringify(readStored(game, slot)) !== JSON.stringify(original)) return false;
+  return writeStored(game, slot, sealed, { noServer: true, updatedAt: info.updatedAt, cloud: info.cloud }).ok;
+}
+
+export async function ensureSealed(game: string, slot: string): Promise<void> {
+  await hydrate(game, slot);
+  const stored = readStored(game, slot);
+  if (!isEnvelope(stored) || mirrorGet(game, slot)?.sealed !== stored) {
+    throw Error(unreadableHint());
   }
-  const plain = await hydrate(game, slot, fallback);
-  if (plain === null && !(fallback !== undefined && fallback !== null)) return;
-  const sealed = await sealAsync(plain ?? fallback);
-  if (typeof sealed === 'string') a.savePut(game, slot, sealed, { noServer: true });
 }
-/** 用兜底明文重建某个槽的密文（自愈路径：副本是旧密钥写的 → 直接用当前进度覆盖） */
-async function resealWith(game: string, slot: string, plain: unknown, k: string | null): Promise<boolean> {
-  const a = api; if (!a || plain === undefined || plain === null) return false;
-  const sealed = await sealAsync(plain);
-  if (typeof sealed !== 'string') return false;
-  a.savePut(game, slot, sealed, { noServer: true });
-  if (k) mirror.set(k, { sealed, plain, sig: sigOf(plain), held: true });
-  badSlots.delete(slotKeyFor(game, slot));
-  L.log('🛟 账号库存档已用当前进度重建（那份旧的解不开，留着也没用）。', 'info');
-  return true;
-}
-/** 这一槽的"健康键"（不依赖账号 id：切号时也该按游戏/槽位记） */
-const slotKeyFor = (game: string, slot: string): string => game + '/' + slot;
-/** 某个游戏下**所有**槽位都确认成密文（上传前调用：上传走的是 `saveGet`，拿到的就是密文串） */
-export async function sealAll(game: string, fallback?: unknown): Promise<void> {
+
+export async function sealAll(game: string): Promise<void> {
   const a = api; if (!a) return;
-  const fb = fallback ?? liveSaveObj();
-  for (const s of a.slots(game)) await ensureSealed(game, s.slot, fb);
-}
-/** 主槽位（account-ui 里 SLOT = 'main'）：一键上传/自动同步前调用 */
-export const sealMainSlot = (game: string, fallback?: unknown): Promise<void> => ensureSealed(game, 'main', fallback ?? liveSaveObj());
-
-/** M42：当前进度（对象形态）——账号库副本解不开时用它重建。解析不了就返回 undefined（那就只警告，不乱写）。 */
-function liveSaveObj(): unknown | undefined {
-  try {
-    const raw = SaveVault.currentPlain();
-    return raw ? JSON.parse(raw) : undefined;
-  } catch { return undefined; }
+  const uid = a.currentUid();
+  for (const s of a.slots(game)) {
+    await ensureSealed(game, s.slot);
+    if (uid !== a.currentUid()) throw Error('账号已变更，已停止上传。');
+  }
 }
 
-/** 拉取/合并之后：把落地的密文解进内存，并把明文喂给 applySave（游戏只认明文对象） */
-async function applyOnPull(game: string, slot: string, apply: (d: unknown) => boolean): Promise<void> {
-  const obj = await hydrate(game, slot);
-  if (obj) apply(obj);
-}
-/** main.ts 挂上来的 `window.V4Account.applySave`（这里不做类型依赖，避免循环 import） */
-function applySaveOf(d: unknown): boolean {
-  const w = window as unknown as { V4Account?: { applySave?: (x: unknown) => boolean } };
-  return !!w.V4Account?.applySave?.(d);
+async function readable(data: unknown): Promise<boolean> {
+  if (typeof data === 'string') return !!await decodeRecord(data);
+  return !!data && typeof data === 'object' && !Array.isArray(data);
 }
 
-/** 把某个账号名下的存档槽全部预热（登录成功 / 面板打开时调用）
- *  M42：`fallback` 是当前进度的明文 —— 哪一槽是旧密钥写的就当场用它重建（自愈），而不是每 15 秒抱怨一次。 */
-export async function warmUp(game: string, fallback?: unknown): Promise<void> {
+export async function warmUp(game: string): Promise<void> {
   const a = api; if (!a) return;
-  for (const s of a.slots(game)) await hydrate(game, s.slot, fallback);
+  const uid = a.currentUid();
+  for (const s of a.slots(game)) {
+    if (uid !== a.currentUid()) return;
+    await hydrate(game, s.slot);
+  }
+}
+
+// 上传前一次性写密文。等待解密或加密期间，其他标签页可能切号、换档或更新同一槽。
+export async function saveForUpload(game: string, slot: string, data: unknown): Promise<AccountResult> {
+  const a = api, uid = a?.currentUid(), identity = a?.siteIdentity();
+  if (!a || !uid) return { ok: false, err: '账号已变更，请重新同步。' };
+  const original = readStored(game, slot);
+  const stamp = a.saveInfo(game, slot)?.updatedAt;
+  let snapshot: unknown;
+  try { snapshot = JSON.parse(JSON.stringify(data)); }
+  catch { return { ok: false, err: '无法保存当前进度。' }; }
+  if (typeof original === 'string' && !await hydrate(game, slot)) return { ok: false, err: unreadableHint() };
+  const sealed = await sealAsync(snapshot);
+  if (typeof sealed !== 'string' || !isEnvelope(sealed)) return { ok: false, err: '无法加密当前进度，已停止上传。' };
+  if (uid !== a.currentUid() || identity !== a.siteIdentity() || stamp !== a.saveInfo(game, slot)?.updatedAt ||
+      JSON.stringify(original) !== JSON.stringify(readStored(game, slot))) {
+    return { ok: false, err: '账号或本地存档已变更，请重新同步。' };
+  }
+  const result = a.savePut(game, slot, sealed, { noServer: true });
+  if (result.ok) mirror.set(mkey(uid, game, slot), { sealed, plain: snapshot });
+  return result;
 }
 
 /** 劫持账号库对象：记录读写走密文，拉取后自动解密 */
 export function interceptAccount(a: Acct): void {
   if (api) return;
   api = a;
-  const origGet = a.saveGet.bind(a);
-  const origPut = a.savePut.bind(a);
+  readStored = a.saveGet.bind(a);
+  writeStored = a.savePut.bind(a);
   const origPullAll = a.pullAll.bind(a);
   const origPushAll = a.pushAll.bind(a);
   const origSyncNow = a.syncNow.bind(a);
   a.saveGet = function (game: string, slot: string) {
-    const raw = origGet(game, slot);
+    const raw = readStored(game, slot);
     /* 磁盘上还是明文（原生路径写的）→ 直接给明文，别让镜像里的旧值盖掉新档 */
     if (typeof raw !== 'string' || !isEnvelope(raw)) return raw;
-    const env = parseEnvelope(raw);
     const rec = mirrorGet(game, slot);
-    return (env && rec?.held && rec.sig === env.sig) ? rec.plain : raw;
+    return rec?.sealed === raw ? rec.plain : raw;
   };
-  a.savePut = function (game: string, slot: string, data: unknown, opts?: any) {
-    const id = a.currentUid?.();
-    const k = id ? mkey(id, game, slot) : null;
-    const sig = sigOf(data);
-    if (k) mirror.set(k, { sealed: null, plain: data, sig });
-    const r = origPut(game, slot, data, opts);        // 同步落盘（保证数据不丢）
-    /* 密文写盘是异步的，下一拍覆盖；`noServer` 保证不会用明文多推一次云 */
-    void (async () => {
-      const sealed = await sealAsync(data);
-      if (typeof sealed !== 'string') return;
-      origPut(game, slot, sealed, { ...(opts || {}), noServer: true });
-      if (k) mirror.set(k, { sealed, plain: data, sig, held: true });
-    })();
+  a.savePut = function (game, slot, data, opts) {
+    const uid = a.currentUid();
+    const prior = readStored(game, slot);
+    if (typeof prior === 'string' && mirrorGet(game, slot)?.sealed !== prior) {
+      return { ok: false, err: unreadableHint() };
+    }
+    const r = writeStored(game, slot, data, opts);
+    if (!uid || !r.ok) return r;
+    const k = mkey(uid, game, slot);
+    badSlots.delete(k);
+    mirror.delete(k);
+    // Read the stored snapshot, never a mutable game object after an await.
+    if (!isEnvelope(data)) void hydrate(game, slot).catch(err => console.warn(err));
     return r;
   };
-  a.pullAll = async function (game: string) {
-    const r = await origPullAll(game);
-    await applyOnPull(game, 'main', (d) => !!applySaveOf(d));
-    return r;
-  };
-  /* 上传前先确保磁盘上是密文：account.js 的上传循环走 `saveGet`，取到的就是密文串
-     —— 这一步是"Gist / OneDrive 里也是密文"的关键 */
-  a.pushAll = async function (game: string) {
-    await sealAll(game, liveSaveObj()).catch(() => undefined);
-    return await origPushAll(game);
-  };
-  a.syncNow = async function (game: string) {
-    await sealAll(game, liveSaveObj()).catch(() => undefined);
-    const r = await origSyncNow(game);
-    await applyOnPull(game, 'main', (d) => !!applySaveOf(d));
-    return r;
-  };
-  void open();                                   // 后台先把密钥收好
-  /* 账号库自己挑账号（切号/新登录）时会走原生路径写明文，这里定期补一次加密 + 预热 */
-  if (!warmTimer) warmTimer = setInterval(() => { void warmUp('zombie-survival', liveSaveObj()); }, 15000);
-  L.log('🔐 账号库存档已加密（' + ENVELOPE_MAGIC + ' 密文落盘，密钥来自 worker 生成的那把）。', 'dim');
+
+  // UI applies the main slot exactly once, after a confirmed download.
+  const failed = (err: unknown) => ({ ok: false, err: String(err) });
+  async function transfer(game: string, mode: 'pull' | 'push' | 'sync') {
+    const uid = a.currentUid();
+    const sameAccount = () => uid && uid === a.currentUid();
+    try {
+      if (mode === 'pull') await warmUp(game);
+      else await sealAll(game);
+      if (!sameAccount()) return failed('账号已变更。');
+      const r = mode === 'push' ? await origPushAll(game)
+        : mode === 'sync' ? await origSyncNow(game, readable) : await origPullAll(game, readable);
+      if (!r.ok || !sameAccount()) return r.ok ? failed('账号已变更。') : r;
+      if ((r.pulled as string[] | undefined)?.includes('main') && !await hydrate(game, 'main')) {
+        return failed('账号存档未能解密。');
+      }
+      return sameAccount() ? r : failed('账号已变更。');
+    } catch (err) { return failed(err); }
+  }
+  a.pullAll = game => transfer(game, 'pull');
+  a.pushAll = game => transfer(game, 'push');
+  a.syncNow = game => transfer(game, 'sync');
+  void open().then(c => {
+    if (!c) L.log('⚠️ 账号存档密钥不可用，已暂停加密和上传。', 'danger');
+  });
+  if (!warmTimer) warmTimer = setInterval(() => { void warmUp('zombie-survival'); }, 15000);
 }
 
 /** 账号库就绪后调用一次 */
@@ -250,7 +234,7 @@ export function initAccountVault(): void {
   const a = window.DSHAccount as Acct | undefined;
   if (!a) { L.log('ℹ️ 账号库没加载：本机只跑游戏主档（同样加密）。', 'dim'); return; }
   interceptAccount(a);
-  void warmUp('zombie-survival', liveSaveObj());
+  void warmUp('zombie-survival');
 }
 
 /* 探针用：当前是否已经拿到密钥、镜像里有多少条 */
