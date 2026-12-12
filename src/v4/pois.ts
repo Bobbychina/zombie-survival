@@ -153,13 +153,13 @@ export const POIS: Record<string, PoiDef> = {
 };
 
 export const BIOME_INFO: Record<string, { name: string; color: string; passable: boolean }> = {
-  city:       { name:'市区',   color:'#3b4152', passable:true },
-  suburb:     { name:'郊区',   color:'#33403a', passable:true },
-  industrial: { name:'工业区', color:'#4a4038', passable:true },
-  forest:     { name:'林地',   color:'#2b3a2c', passable:true },
-  farm:       { name:'农田',   color:'#3d3a24', passable:true },
-  water:      { name:'水域',   color:'#1d2c3e', passable:false },   // 走路不行，但可以游（M7）
-  ruins:      { name:'废墟',   color:'#3a3138', passable:true },
-  military:   { name:'军事区', color:'#40352c', passable:true },
-  highway:    { name:'公路',   color:'#2e3238', passable:true },
+  city:       { name:'市区',   color:'#677360', passable:true },
+  suburb:     { name:'郊区',   color:'#526b4e', passable:true },
+  industrial: { name:'工业区', color:'#8b7757', passable:true },
+  forest:     { name:'林地',   color:'#334f39', passable:true },
+  farm:       { name:'农田',   color:'#797c43', passable:true },
+  water:      { name:'水域',   color:'#365f63', passable:false },   // 走路不行，但可以游（M7）
+  ruins:      { name:'废墟',   color:'#796657', passable:true },
+  military:   { name:'军事区', color:'#686c49', passable:true },
+  highway:    { name:'公路',   color:'#545a4d', passable:true },
 };

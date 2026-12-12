@@ -3,10 +3,11 @@
 import './styles/game.css';
 import './styles/v4.css';
 import './styles/tutorial.css';
+import './styles/field-edition.css';
+import './styles/art-reset.css';
+import './styles/key-art.css';
 import './legacy/game.ts';
-// M8：账号库（原生 JS，同一份文件也被 bobbychina.github.io/games 大厅用 <script> 引用——
-// 打进这里是为了让单文件离线版也能注册/登录/存本地档，云同步当然还是要联网）
-import './account/account.js';
+// 账号库由 vite.config.ts 注入。离线版内联，主站由共享脚本提供。
 
 /** legacy 底座通过垫片挂在 window 上的 API（新模块统一从这里取） */
 export interface LegacyApi {
@@ -278,7 +279,7 @@ async function main() {
      把磁盘上的密文解进内存；legacy 的 boot() 是同步流程，所以必须在它之前 hydrate。 */
   const vaultState = await saveVault.SaveVault.init();
   (window as any).V4Vault = saveVault.SaveVault;
-  /* M29：账号库那条链路（本机记录 / GitHub Gist / OneDrive）也走同一把 worker 密钥加密 —— */
+  /* 账号槽 ZSV2 使用独立密钥。Worker 与主线程降级路径共用同一套持久化规则。 */
   accountVault.initAccountVault();
   (window as any).V4AccountVault = { status: accountVault.accountVaultStatus, warmUp: accountVault.warmUp };
   /* M30：湿度 / 淋湿 / 病症链 —— legacy 与 env.ts 通过 window.V4Survival 读写。
@@ -345,6 +346,7 @@ async function main() {
      M33：沙盒 iframe 里不做这套（那里压根不读主档，指纹校验会读出一个"别人的档"来）。 */
   if (!LAB) { preVerdict = integrity.inspectBeforeBoot(); integrity.installWriteHook(); }
   L.boot();
+  if (vaultState.writeBlocked) L.toast('主档保护', vaultState.writeBlocked, 'bad');
   if (!LAB) integrity.reportAfterBoot();
   if (!LAB) {
     if (vaultState.mode === 'main-thread') L.log('🔐 存档加密：worker 不可用，已降级成主线程 AES-GCM（存档同样不是明文）。', 'dim');
@@ -423,8 +425,7 @@ async function main() {
   });
 }
 
-/** 验证钩子：?dev=fresh,battle / dev=battle / dev=none —— 供 playwright 截图脚本用，正式玩法不受影响。
- *  fresh 会清档并重载一次（用 sessionStorage 防止无限重载）。 */
+// 截图探针需要空白进度时，应使用独立浏览器上下文。打开链接不能清除已有进度。
 function runDevHook(
   battleUi: { startV4Combat(f: any[], o?: any): void },
   worldState: typeof import('./v4/worldstate'),
@@ -436,14 +437,6 @@ function runDevHook(
   const raw = new URLSearchParams(location.search).get('dev');
   if (!raw) return;
   const tokens = raw.split(',').filter(Boolean);
-  if (tokens.includes('fresh') && !sessionStorage.getItem('dev-fresh')) {
-    sessionStorage.setItem('dev-fresh', '1');
-    localStorage.removeItem('zombie_survival_save_v2');
-    // 去掉 fresh 之后如果没剩别的 token，也要留一个占位，否则 URLSearchParams 拿到空串会当没开钩子
-    const rest = tokens.filter(t => t !== 'fresh');
-    location.replace(location.pathname + '?dev=' + (rest.length ? rest.join(',') : 'ready'));
-    return;
-  }
   (window as any).DEV = {
     state: () => L.S,
     battle: (ids: string[] = ['walker', 'runner']) => battleUi.startV4Combat(ids, { title: '冒烟遭遇' }),

@@ -588,17 +588,25 @@ window.__renderErr = null;
     所有落盘都过 writeSave 这一个口子，所以在它头上拦一刀就够了（自动存档、手动保存、重开新档全覆盖）。 */
 const isLab = () => !!(window.__ZSV_LAB);
 const vault = () => (typeof window.V4Vault === 'object' && window.V4Vault) ? window.V4Vault : null;
-function writeSave(s){
+let lastBlockedSave = '';
+function writeSave(s, replaceUnreadable=false){
   if(isLab()) return true;                                     // 沙盒：假装存了，实际什么都不写
   try{
     const payload = JSON.stringify(s);
     const v = vault();
     if(v){
-      const prev = (v.status && v.status().cached) || null;   // 上一份明文（内存里的），当备份
-      v.write(payload, { backup: !!prev, backupRaw: prev });
-      /* M39：顺手考虑存一份历史快照（节流规则在 backup-core：天数变了必存、同一天最多 2 份、间隔 ≥5 分钟） */
-      if(v.maybeSnapshot) void v.maybeSnapshot(payload);
-      return true;                                            // 落盘是异步的，失败会写进 status().lastError
+      const saved = v.write(payload, { backup: true, replaceUnreadable });
+      // 历史快照也只接受已落盘的状态。
+      void saved.then(ok => {
+        if(ok){
+          lastBlockedSave = '';
+          if(v.maybeSnapshot) void v.maybeSnapshot(payload);
+          return;
+        }
+        const reason = v.status().writeBlocked;
+        if(reason && reason !== lastBlockedSave){ log('⚠️ ' + reason, 'danger'); lastBlockedSave = reason; }
+      });
+      return true;
     }
     /* 保险箱没起来（极罕见）：退回老的 localStorage 直写，宁可明文也不能丢档 */
     const prev2 = localStorage.getItem(SAVE_KEY);
@@ -620,7 +628,7 @@ function saveGame(quiet){
     void v.flush().then((landed) => {
       if(quiet) return;
       if(landed && ok) log('💾 进度已保存（第 '+S.day+' 天，加密落盘）。','info');
-      else toast('保存失败','本地存储被拒绝或已满。','bad');
+      else toast('保存失败',v.status().writeBlocked || '本地存储被拒绝或已满。','bad');
     });
     return ok;
   }
@@ -645,7 +653,7 @@ function readSavedRaw(){
   const v = vault();
   const cached = v && v.read ? v.read() : null;
   if(cached) return cached;
-  return localStorage.getItem(SAVE_KEY);
+  return lsGet(SAVE_KEY);
 }
 function lsGet(k){ try{ return localStorage.getItem(k); }catch(e){ return null; } }
 function lsSet(k,v){ try{ localStorage.setItem(k,v); return true; }catch(e){ return false; } }
@@ -851,11 +859,12 @@ function loadGame(silent){
           try{
             const mig2 = migrateSave(JSON.parse(txt));
             if(mig2.error){ toast('读档被拒绝', mig2.error, 'bad'); return; }
-            S = sanitizeSave(mig2.data);
-            if(!S){ toast('读档失败','存档内容无法解析。','bad'); return; }
+            const recovered = sanitizeSave(mig2.data);
+            if(!recovered){ toast('读档失败','存档内容无法解析。','bad'); return; }
+            S = recovered;
             battle = null; window.__renderErr = null; closeAllModals(); clearLog();
             log('📂 读取存档：第 '+S.day+' 天（来源：加密备份 .bak）。','info');
-            log('🛟 主存档损坏，已自动回退到上一次的备份。','danger');
+            log('🛟 已临时读取上次备份。请点「回滚备份」确认后再保存。','danger');
             render();
           }catch(e){ toast('读档失败','备份也解析不了。','bad'); }
         });
@@ -865,9 +874,10 @@ function loadGame(silent){
     }
     if(!d){ if(!silent) toast('没有可用存档','主存档与备份都读不出来，可以重新开始。','bad'); return false; }
     const mig = migrateSave(d);
-    if(mig.error){ toast('读档被拒绝', mig.error, 'bad'); return false; }
-    S = sanitizeSave(mig.data);
-    if(!S){ toast('读档失败','存档内容无法解析。','bad'); return false; }
+    if(mig.error){ vault()?.protectUnreadable?.(); toast('读档被拒绝', mig.error, 'bad'); return false; }
+    const loaded = sanitizeSave(mig.data);
+    if(!loaded){ vault()?.protectUnreadable?.(); toast('读档失败','存档内容无法解析。','bad'); return false; }
+    S = loaded;
     battle = null; window.__renderErr = null;
     closeAllModals(); clearLog();
     syncAmmo();                                  // M32b：读档后把 S.ammo 镜像对齐到背包里的实弹（旧版这里是 0 → 有弹也开不了枪）
@@ -875,7 +885,7 @@ function loadGame(silent){
     if(source !== '主存档') log('🛟 主存档损坏，已自动回退到上一次的备份。','danger');
     render();
     return true;
-  }catch(e){ toast('读档失败', e.message, 'bad'); return false; }
+  }catch(e){ vault()?.protectUnreadable?.(); toast('读档失败', e.message, 'bad'); return false; }
 }
 // v1 存档迁移：老玩家不用从零开始
 function migrateV1(){
@@ -948,7 +958,11 @@ function restoreBackup(){
           const clean = sanitizeSave(mig.data);
           if(!clean){ toast('回滚失败','备份内容不完整。','bad'); return; }
           S = clean; battle = null; window.__renderErr = null; closeAllModals(); clearLog(); render();
-          log('🛟 已回滚到备份：第 '+S.day+' 天。','info'); autosave();
+          writeSave(S, true);
+          void v.flush().then(ok => {
+            if(ok) log('🛟 已回滚到备份：第 '+S.day+' 天。','info');
+            else toast('回滚未保存', v.status().writeBlocked || '请检查本地存储空间。', 'bad');
+          });
         }catch(e){ toast('回滚失败','备份解析不了。','bad'); }
       });
     }; } });
@@ -969,7 +983,7 @@ function adoptPlainSave(plain, why){
   S = clean; battle = null; window.__renderErr = null; closeAllModals(); clearLog();
   syncAmmo();                      // M39：导入/回滚走的是同一套清洗，镜像要跟着重算（否则 HUD 显示 0 发）
   log(why + '：第 ' + S.day + ' 天。','info');
-  render(); autosave();
+  render(); writeSave(S, true);
   return true;
 }
 function copyText(text){
@@ -2052,7 +2066,7 @@ function render(){
     }catch(_){}
   }
 }
-function baseLevel(){ let s = 0, k; for(k in S.base) s += S.base[k]; return s; }
+function baseLevel(){ let s = 0; for(const k of Object.keys(BASE_UP)){ const level = S.base[k]; if(typeof level === 'number' && Number.isFinite(level)) s += level; } return s; }
 
 /* ───────────── 弹窗 ───────────── */
 let modalStack = [];
@@ -2634,18 +2648,19 @@ function gameOver(msg, opts){
   if(window.__v4Ending) window.__v4Ending('dead');
   render();
 }
-function restart(){
+function restart(confirmed=false){
+  if(!confirmed && vault()?.status().writeBlocked){ confirmRestart(); return; }
   closeAllModals();
   S = newState(); battle = null;
   clearLog(); initGame(true);
   // M7.1：进游戏改成自动读档后，"新游戏"必须立刻把旧档覆盖掉——否则新开一局还没自动存就关页面，旧档会复活
-  writeSave(S);
+  writeSave(S, confirmed);
 }
 /** M7.1：自动读档之后，重开 = 不可逆地丢进度，必须二次确认（想做的是防误点丢档） */
 function confirmRestart(){
   modal({ title:'🔄 重开新档', sticky:true,
     body:'<p class="muted">现在进游戏会自动读档。重开会丢弃当前进度、从第 1 天重新开始，旧存档被覆盖后<b>无法恢复</b>。<br>想留个后路：先在 ☰ 菜单点「💾 保存」（会刷新本机加密备份），之后还能用「🛟 回滚备份」找回来。</p>',
-    footer:'<button class="btn danger" onclick="closeAllModals();restart()">确认重开</button>' +
+    footer:'<button class="btn danger" onclick="closeAllModals();restart(true)">确认重开</button>' +
       '<button class="btn" data-close>取消</button>' });
 }
 
