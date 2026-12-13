@@ -584,11 +584,12 @@ export async function handle(req, env) {
       const raw = await readJSON(req);
       const s = scoreAny(raw);
       if (!s) return err(req, 400, 'bad_score', '成绩字段不合法（生存榜: game/time/kills/level/wave；赛车榜: game=racing3d & track/lap/total/speed）');
-      /* 每人每个榜 SCORE_CD_SEC 秒一次（KV 的 expirationTtl 下限 60 秒，所以冷却长度写在值里） */
+      /* KV 的 expirationTtl 下限为 60 秒，实际冷却按记录时间计算。 */
+      const cooldownSec = s.game === 'racing3d' ? 15 : SCORE_CD_SEC;
       const cdKey = 'scorecd:' + s.game + (s.track ? ':' + s.track : '') + ':' + me.uid;
-      const wait = await cdLeft(env, cdKey, SCORE_CD_SEC);
+      const wait = await cdLeft(env, cdKey, cooldownSec);
       if (wait > 0) return json(req, { ok: false, error: 'cooldown', message: '刚提交过，' + wait + ' 秒后再来' }, 429);
-      await cdMark(env, cdKey, SCORE_CD_SEC);
+      await cdMark(env, cdKey, cooldownSec);
 
       const name = String(me.name || '').slice(0, 24);
       const row = (s.game === 'racing3d')

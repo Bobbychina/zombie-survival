@@ -548,14 +548,24 @@ let token1 = '', uid1 = '';
   const gSelf = await j(await get('game=racing3d&track=ring&name=GhostData'));
   ok('GET 账号名大小写不敏感，命中且 name 回原标题', gSelf.ghost && gSelf.ghost.lap === 18345 && gSelf.ghost.name === 'ghostdata', JSON.stringify(gSelf).slice(0, 140));
 
-  /* 排行榜那套 60 秒冷却改走同一个冷却闸后，口径不能变（回归） */
+  /* 赛车只冷却 15 秒，KV 最短留存 60 秒。 */
   const scBody = { game: 'racing3d', track: 'ring', lap: 30000, total: 95000, speed: 200 };
   const s1 = await handle(rq('POST', '/api/score', { token: t3, body: scBody }), e);
   const s2 = await handle(rq('POST', '/api/score', { token: t3, body: scBody }), e);
   const scKey = Object.keys(e.DSH_KV._dump()).find(k => k.startsWith('scorecd:'));
+  const realNow = Date.now;
+  const fixed = realNow();
+  try {
+    Date.now = () => fixed;
+    for (const [elapsed,status] of [[14999,429],[15000,200]]) {
+      await e.DSH_KV.put(scKey, JSON.stringify({ at: fixed - elapsed }), { expirationTtl: 60 });
+      const response = await handle(rq('POST','/api/score',{token:t3,body:scBody}),e);
+      ok('赛车冷却 '+elapsed+' ms', response.status === status, response.status);
+    }
+  } finally { Date.now = realNow; }
   await e.DSH_KV.put(scKey, JSON.stringify({ at: Date.now() - 61000 }), { expirationTtl: 60 });
   const s3 = await handle(rq('POST', '/api/score', { token: t3, body: scBody }), e);
-  ok('排行榜冷却口径不变：60 秒内 429、过期放行',
+  ok('赛车立即重试 429，61 秒后放行',
     s1.status === 200 && s2.status === 429 && s3.status === 200, s1.status + '/' + s2.status + '/' + s3.status);
 }
 
