@@ -37,3 +37,7 @@ id = "55c168162fc8475990ba74b5a728003f"
 [[analytics_engine_datasets]]
 binding = "AE"
 dataset = "site_hits"
+
+[[analytics_engine_datasets]]
+binding = "VS_BALANCE"
+dataset = "vs_balance"

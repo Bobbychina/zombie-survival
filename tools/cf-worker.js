@@ -392,9 +392,50 @@ function lbBetter(game, row, prev) {
   return row.time > (prev.time || 0) || (row.time === (prev.time || 0) && row.kills > (prev.kills || 0));
 }
 
+// Restricted to the game endpoint. Do not expand account CORS.
+async function balance(req, env) {
+  const origin = req.headers.get('origin');
+  if (!['https://bobbycn.cc','https://www.bobbycn.cc','https://bobbychina.github.io'].includes(origin))
+    return new Response(null, {status:403});
+  const reply = status => new Response(null, {status, headers:{
+    'Access-Control-Allow-Origin':origin, 'Access-Control-Allow-Methods':'POST',
+    'Access-Control-Allow-Headers':'content-type', 'Cache-Control':'no-store', Vary:'Origin'
+  }});
+  if (req.method === 'OPTIONS') return reply(204);
+  if (req.method !== 'POST') return reply(405);
+  if (req.headers.get('content-type') !== 'application/json') return reply(415);
+  if (req.headers.has('content-encoding') || !req.body) return reply(400);
+  const reader = req.body.getReader();
+  let raw = '';
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  try {
+    for (;;) {
+      const {done,value} = await reader.read();
+      if (done) break;
+      bytes += value.length;
+      if (bytes > 768) { await reader.cancel(); return reply(413); }
+      raw += decoder.decode(value,{stream:true});
+    }
+    const row = JSON.parse(raw + decoder.decode());
+    if (!Array.isArray(row) || row.length !== 25) return reply(400);
+    const [version,run,mode,event,chapter,...values] = row;
+    if (version !== 'vs1' || typeof run !== 'string' || !/^[a-f0-9]{24}$/.test(run) ||
+        !['campaign','surge','endless'].includes(mode) ||
+        !['minute','clear','death','failed','victory','exit','boss','practice','stop'].includes(event) ||
+        !Number.isInteger(chapter) || chapter < 1 || chapter > 6 ||
+        !values.every(n => Number.isSafeInteger(n) && n >= 0 && n <= 1e9)) return reply(400);
+    if (!env.VS_BALANCE) return reply(503);
+    env.VS_BALANCE.writeDataPoint({indexes:[run],blobs:[version,mode,event,String(chapter)],doubles:values});
+    return reply(204);
+  } catch (e) { return reply(e instanceof SyntaxError ? 400 : 503); }
+}
+
+
 export async function handle(req, env) {
   const url = new URL(req.url);
   const path = url.pathname;
+  if (path === '/api/vs-balance') return balance(req, env);
   const pepper = (env && env.DSH_PEPPER) || DEFAULT_PEPPER;
 
   if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors(req) });
