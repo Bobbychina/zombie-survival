@@ -393,6 +393,23 @@ function lbBetter(game, row, prev) {
 }
 
 // Restricted to the game endpoint. Do not expand account CORS.
+// vs2 keeps the original twenty doubles. Numeric vectors have a fixed, bounded schema.
+function balanceVectors(groups) {
+  const limits = [
+    [4,16,24,36], null, Array(12).fill(1), Array(16).fill(16),
+    Array(20).fill(1e9), Array(20).fill(1e9), Array(10).fill(1e9),
+    Array(7).fill(1e9), [10000,1e9,10000,10000,1e9,1e9],
+    [4,4,4,1e9,1e9,1e9,1e9], Array(20).fill(1e9)
+  ];
+  if (!Array.isArray(groups) || groups.length !== limits.length) return false;
+  if (!Array.isArray(groups[1]) || ![5,10,15,20].includes(groups[1].length)) return false;
+  limits[1] = Array(groups[1].length / 5).fill([16,16,1,24,16]).flat();
+  return groups.every((v,i) => Array.isArray(v) && v.length === limits[i].length &&
+    v.every((n,j) => Number.isSafeInteger(n) && n >= 0 && n <= limits[i][j])) &&
+    groups[5].every((n,i)=>n<=groups[4][i] && groups[10][i]<=n) &&
+    groups[9][2]<=groups[9][1] && groups[9][1]<=groups[9][0];
+}
+
 async function balance(req, env) {
   const origin = req.headers.get('origin');
   if (!['https://bobbycn.cc','https://www.bobbycn.cc','https://bobbychina.github.io'].includes(origin))
@@ -414,19 +431,24 @@ async function balance(req, env) {
       const {done,value} = await reader.read();
       if (done) break;
       bytes += value.length;
-      if (bytes > 768) { await reader.cancel(); return reply(413); }
+      if (bytes > 2048) { await reader.cancel(); return reply(413); }
       raw += decoder.decode(value,{stream:true});
     }
     const row = JSON.parse(raw + decoder.decode());
-    if (!Array.isArray(row) || row.length !== 25) return reply(400);
+    if (!Array.isArray(row)) return reply(400);
+    const v2 = row[0] === 'vs2';
+    if (!v2 && bytes > 768) return reply(413);
+    if (row.length !== (v2 ? 26 : 25)) return reply(400);
+    const vectors = v2 ? row.pop() : [];
+    if (v2 && !balanceVectors(vectors)) return reply(400);
     const [version,run,mode,event,chapter,...values] = row;
-    if (version !== 'vs1' || typeof run !== 'string' || !/^[a-f0-9]{24}$/.test(run) ||
+    if ((!v2 && version !== 'vs1') || typeof run !== 'string' || !/^[a-f0-9]{24}$/.test(run) ||
         !['campaign','surge','endless'].includes(mode) ||
         !['minute','clear','death','failed','victory','exit','boss','practice','stop'].includes(event) ||
         !Number.isInteger(chapter) || chapter < 1 || chapter > 6 ||
         !values.every(n => Number.isSafeInteger(n) && n >= 0 && n <= 1e9)) return reply(400);
     if (!env.VS_BALANCE) return reply(503);
-    env.VS_BALANCE.writeDataPoint({indexes:[run],blobs:[version,mode,event,String(chapter)],doubles:values});
+    env.VS_BALANCE.writeDataPoint({indexes:[run],blobs:[version,mode,event,String(chapter),...vectors.map(v=>v.join(','))],doubles:values});
     return reply(204);
   } catch (e) { return reply(e instanceof SyntaxError ? 400 : 503); }
 }
